@@ -672,6 +672,9 @@ def backfill_projections_cmd(
     the upcoming week's matchups, so that week is (re-)fetched before kickoff,
     and any week a missed run left empty is filled too. In that mode only weeks
     with matchups count, so nothing is fetched for weeks not yet scheduled.
+
+    Only Sleeper-platform seasons are touched; legacy (NFL.com) seasons are
+    skipped.
     """
     _bootstrap_settings_and_logging()
 

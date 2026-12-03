@@ -188,6 +188,22 @@ regular-season boundary, so playoff/consolation weeks are covered without
 hardcoding week 17. The live DB was backfilled for 2018-2025; pre-2018 seasons
 predate Sleeper projection coverage and yield only hollow rows (filtered out).
 
+**Sleeper-platform seasons only (2026-12).** Projections are now written only
+for seasons whose `seasons.platform` is `sleeper`; legacy (NFL.com) seasons are
+golden and are never added to, re-fetched or superseded, and a year with no
+season row is refused too. A week whose only rows have NULL `projected_points`
+(fetched before the season's rules loaded) no longer counts as populated.
+
+**Past weeks.** Sleeper serves a played week as one snapshot, re-stamped the
+night after Monday's game. It blanks players who were inactive or left the game
+hurt, so those player-weeks have no Sleeper projection however late you fetch.
+
+**Team DEF keys.** Sleeper's DEF projections use bare keys (`sack`, `int`,
+`fum_rec`, `safe`, `blk_kick`, `st_td`, `def_td`, `pts_allow`, `yds_allow`).
+`pts_allow` / `yds_allow` are fractional expectations; they are rounded half-up
+to whole numbers so they land in the league's whole-number brackets, and are
+emitted only when present (a defaulted 0 would award the shutout bracket).
+
 ### Limitations
 
 - No private league data for us — we don't have a Sleeper league

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ff_pipeline.crawlers.sleeper.client import LocalFixtureSource
@@ -74,7 +74,7 @@ def source() -> LocalFixtureSource:
     return LocalFixtureSource(directory=FIXTURE_DIR)
 
 
-def _seed_league_season_with_rules(session: Session) -> int:
+def _seed_league_season_with_rules(session: Session, *, platform: str = "sleeper") -> int:
     """Seed a league + season + minimal scoring rules.
 
     The rules below are a stripped 0.5-PPR equivalent so apply_rules
@@ -84,7 +84,7 @@ def _seed_league_season_with_rules(session: Session) -> int:
 
     session.add(League(league_id=LEAGUE_ID, name="Test League", platform="nfl_com"))
     session.flush()
-    season = Season(league_id=LEAGUE_ID, year=SEASON_YEAR)
+    season = Season(league_id=LEAGUE_ID, year=SEASON_YEAR, platform=platform)
     session.add(season)
     session.flush()
     assert season.season_id is not None
@@ -319,7 +319,7 @@ def test_run_sleeper_without_scoring_rules_leaves_projected_points_null(
     # Seed the season WITHOUT scoring rules.
     session.add(League(league_id=LEAGUE_ID, name="Test League", platform="nfl_com"))
     session.flush()
-    session.add(Season(league_id=LEAGUE_ID, year=SEASON_YEAR))
+    session.add(Season(league_id=LEAGUE_ID, year=SEASON_YEAR, platform="sleeper"))
     session.flush()
     _seed_known_players(session)
 
@@ -417,3 +417,30 @@ def test_run_sleeper_is_idempotent_at_same_fetched_at(
     # No duplicates in the DB.
     proj_count = len(session.execute(select(Projection)).scalars().all())
     assert proj_count == 3
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("seed_platform", ["nfl_com", None])
+def test_run_sleeper_writes_no_projections_outside_a_sleeper_season(
+    session: Session,
+    source: LocalFixtureSource,
+    seed_platform: str | None,
+) -> None:
+    # A legacy (NFL.com) season is golden, and a year with no season row can't
+    # be shown not to be one: neither gets projections. Trending still runs.
+    if seed_platform is not None:
+        _seed_league_season_with_rules(session, platform=seed_platform)
+    _seed_known_players(session)
+
+    result = run_sleeper(
+        session,
+        league_id=LEAGUE_ID,
+        year=SEASON_YEAR,
+        week=WEEK,
+        source=source,
+    )
+    session.commit()
+
+    assert result.projections_added == 0
+    assert session.execute(select(func.count()).select_from(Projection)).scalar_one() == 0
+    assert result.trending_added > 0
