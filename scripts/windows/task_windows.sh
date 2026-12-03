@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Show, hide or check the console windows of the weekly danger-zone Windows tasks
-# (dz-sleeper-capture, dz-vault-sync). Run from WSL:
+# Show, hide or check the console windows of the danger-zone Windows tasks
+# (dz-sleeper-capture, dz-vault-sync, dz-projection-baselines). Run from WSL:
 #
 #   scripts/windows/task_windows.sh status    # mode, command, last run/result of each task
 #   scripts/windows/task_windows.sh hidden    # no window (watch progress in data/logs/)
