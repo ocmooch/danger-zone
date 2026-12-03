@@ -15,8 +15,13 @@ from sqlalchemy import select
 
 from ff_pipeline.canonical.loader import LoadResult, load_season
 from ff_pipeline.crawlers.sleeper_league.archive_view import ArchivedLeague, load_league
-from ff_pipeline.crawlers.sleeper_league.endpoints import SOURCE, Endpoint
-from ff_pipeline.normalizer.sleeper_league import IdentityMaps, normalize
+from ff_pipeline.crawlers.sleeper_league.endpoints import NFL_MAX_WEEK, SOURCE, Endpoint
+from ff_pipeline.normalizer.sleeper_league import (
+    IdentityMaps,
+    RosterSnapshot,
+    WeekSnapshots,
+    normalize,
+)
 from ff_pipeline.normalizer.sleeper_players import league_referenced_ids, resolve
 from ff_pipeline.normalizer.sleeper_status import store_status_snapshots
 from ff_pipeline.repository.models import (
@@ -51,7 +56,7 @@ def build_identity_maps(
     data: ArchivedLeague,
     *,
     league_id: str = FRANCHISE_LEAGUE_ID,
-    reserve_by_week: dict[int, dict[int, set[str]]] | None = None,
+    snapshots: RosterSnapshots | None = None,
 ) -> tuple[IdentityMaps, PlayerPrep]:
     """Owners from the S4 crosswalk; players resolved, DEF rows stamped, stubs created."""
     owner_by_user = {
@@ -110,18 +115,26 @@ def build_identity_maps(
             owner_names=owner_names,
             owner_abbrev=owner_abbrev,
             player_ids=player_ids,
-            reserve_by_week=reserve_by_week or {},
+            pre_snapshots=snapshots.pre if snapshots else {},
+            post_snapshots=snapshots.post if snapshots else {},
         ),
         prep,
     )
 
 
-def reserve_by_week_from_archive(
+@dataclass(slots=True)
+class RosterSnapshots:
+    pre: WeekSnapshots = field(default_factory=dict)
+    post: WeekSnapshots = field(default_factory=dict)
+
+
+def roster_snapshots_from_archive(
     session: Session, store: RawStore, league_id: str, season: int
-) -> dict[int, dict[int, set[str]]]:
-    """IR lists known per week (S5-D3): each archived ``rosters`` revision is
-    assigned to the NFL week Sleeper reported (``/state/nfl``) when it was last
-    seen; the newest revision per week wins."""
+) -> RosterSnapshots:
+    """Rosters known around each week (S5-D3): each archived ``rosters`` revision
+    is assigned to the NFL week Sleeper reported (``/state/nfl``) when it was
+    last seen. The newest revision of week N is its pre-games snapshot; the first
+    revision of week N+1 is its post-games one."""
     states = session.execute(
         select(SourcePayload.first_fetched_at, SourcePayload.sha256)
         .where(SourcePayload.source == SOURCE, SourcePayload.endpoint == Endpoint.STATE.value)
@@ -144,7 +157,7 @@ def reserve_by_week_from_archive(
         )
         .order_by(SourcePayload.last_fetched_at)
     ).all()
-    out: dict[int, dict[int, set[str]]] = {}
+    out = RosterSnapshots()
     for seen_at, sha in revisions:
         weeks = [w for at, w in state_weeks if at <= seen_at]
         if not weeks:
@@ -152,12 +165,41 @@ def reserve_by_week_from_archive(
         body = _json(store, sha)
         if not isinstance(body, list):
             continue
-        out[weeks[-1]] = {
-            int(r["roster_id"]): {str(p) for p in (r.get("reserve") or [])}
+        week = weeks[-1]
+        teams = {
+            int(r["roster_id"]): RosterSnapshot(
+                players=frozenset(str(p) for p in (r.get("players") or [])),
+                reserve=frozenset(str(p) for p in (r.get("reserve") or [])),
+            )
             for r in body
             if isinstance(r, dict) and r.get("roster_id") is not None
         }
+        out.pre[week] = teams
+        out.post.setdefault(week - 1, teams)
     return out
+
+
+def nfl_week_from_archive(session: Session, store: RawStore, season: int) -> int | None:
+    """The NFL week of the newest archived ``/state/nfl``: the upcoming week in
+    the regular season, ``NFL_MAX_WEEK + 1`` once it is over, ``None`` when the
+    state is missing, in the preseason or about another season."""
+    sha = session.scalar(
+        select(SourcePayload.sha256)
+        .where(SourcePayload.source == SOURCE, SourcePayload.endpoint == Endpoint.STATE.value)
+        .order_by(SourcePayload.last_fetched_at.desc())
+        .limit(1)
+    )
+    body = _json(store, sha) if sha is not None else None
+    if not isinstance(body, dict) or str(body.get("season")) != str(season):
+        return None
+    if body.get("season_type") == "post":
+        return NFL_MAX_WEEK + 1
+    if body.get("season_type") != "regular":
+        return None
+    try:
+        return int(body["week"]) or None
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _json(store: RawStore, sha: str) -> Any:
@@ -181,7 +223,7 @@ def load_league_season(
     league_id: str,
     *,
     franchise_league_id: str = FRANCHISE_LEAGUE_ID,
-    reserve_by_week: dict[int, dict[int, set[str]]] | None = None,
+    snapshots: RosterSnapshots | None = None,
     directory_revisions: list[tuple[date, dict[str, Any]]] | None = None,
 ) -> SeasonLoad:
     """Normalize + load one Sleeper league season. The caller commits.
@@ -190,7 +232,7 @@ def load_league_season(
     snapshots for the league's players (S7)."""
     data = load_league(source, league_id)
     ids, prep = build_identity_maps(
-        session, data, league_id=franchise_league_id, reserve_by_week=reserve_by_week
+        session, data, league_id=franchise_league_id, snapshots=snapshots
     )
     bundle = normalize(data, ids)
     result = load_season(session, bundle, league_id=franchise_league_id)
@@ -204,8 +246,10 @@ def load_league_season(
 __all__ = [
     "FRANCHISE_LEAGUE_ID",
     "PlayerPrep",
+    "RosterSnapshots",
     "SeasonLoad",
     "build_identity_maps",
     "load_league_season",
-    "reserve_by_week_from_archive",
+    "nfl_week_from_archive",
+    "roster_snapshots_from_archive",
 ]

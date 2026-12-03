@@ -95,7 +95,7 @@ Each matchup payload row is one team-week:
 | `points` | `matchups.team_score` (and `opponent_score` on the pair) | |
 | `custom_points` | if non-null: `team_score = custom_points`; `extra_data.points_official`, `custom_points` | commissioner override, flagged |
 | `starters[]` + `roster_positions` | `team_rosters.roster_slot` via §4.1, `is_starter = true` | order of `starters` aligns with non-bench positions; `"0"` = empty slot (S2: 9 starters every team-week, no `"0"` seen yet) |
-| `players[]` minus starters | `roster_slot = 'BN'` (or `RES` / `TAXI` from roster reserve/taxi lists) | S2: `players[]` **includes IR players** (sizes 15–21), but `rosters[].reserve` is current state only. ⏸ S5 must decide how past weeks' IR players are labeled (archive revisions of `rosters` give week-end snapshots from S2 on) |
+| `players[]` minus starters | `roster_slot = 'BN'` (or `RES` / `TAXI` from roster reserve/taxi lists) | S2: `players[]` **includes IR players** (sizes 15–21), but `rosters[].reserve` is current state only. ⏸ S5 must decide how past weeks' IR players are labeled (archive revisions of `rosters` give week-end snapshots from S2 on). Loader: non-starters not rostered at the cutoff (Wed 04:00 UTC after the week, per the transaction log) are excluded; IR comes from the `rosters` revisions before and after the week's games, `bench_or_reserve` when they can't tell |
 | `players_points{id: pts}` | `team_rosters.extra_data.platform_points` | official per-player points |
 | `starters_points[]` | cross-check only | |
 

@@ -14,12 +14,21 @@ playoff weeks and asserts the backfill:
 
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
+from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ff_pipeline import projection_backfill
+from ff_pipeline.archive.raw_store import PayloadMeta, RawStore, record_payload
+from ff_pipeline.crawlers.sleeper.client import LiveSleeperSource
+from ff_pipeline.crawlers.sleeper_league.endpoints import state_request
 from ff_pipeline.projection_backfill import fantasy_week_ceiling, run_projection_backfill
 from ff_pipeline.repository.database import create_app_engine
 from ff_pipeline.repository.migrations import upgrade_to_head
@@ -31,6 +40,7 @@ from ff_pipeline.repository.models import (
     Projection,
     ScoringRule,
     Season,
+    SourcePayload,
     Team,
 )
 
@@ -336,3 +346,109 @@ def test_weekly_run_never_refetches_a_finished_season(session: Session) -> None:
     result = _weekly_run(session, src)
     assert src.requested == []
     assert result.skipped == MAX_FANTASY_WEEK
+
+
+def _archive_state(session: Session, store: RawStore, *, week: int) -> None:
+    body = json.dumps({"season": str(SEASON_YEAR), "season_type": "regular", "week": week})
+    sha, _ = store.put(body.encode())
+    req = state_request()
+    record_payload(
+        session,
+        PayloadMeta("sleeper_league", req.endpoint.value, req.url, None, None, None, 200),
+        sha256=sha,
+        byte_size=len(body),
+        fetched_at=datetime.now(tz=UTC),
+        run_id="test",
+    )
+    session.commit()
+
+
+@pytest.mark.integration
+def test_lagging_matchups_still_fetch_the_upcoming_week(
+    session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The league load failed: matchups stop at week 9 (stored 0-0), the NFL is on week 10.
+    _seed_season_with_full_schedule(session)
+    _drop_matchups_after(session, 9)
+    _set_week_scores(session, through_week=8)
+    store = RawStore(tmp_path / "raw")
+    _archive_state(session, store, week=10)
+
+    src = RecordingSleeperSource()
+    log = MagicMock()  # the cached structlog logger escapes capture_logs in a full run
+    monkeypatch.setattr(projection_backfill, "log", log)
+    result = run_projection_backfill(
+        session,
+        league_id=LEAGUE_ID,
+        start_year=SEASON_YEAR,
+        end_year=SEASON_YEAR,
+        source=src,
+        matchups_only=True,
+        refresh_latest_week=True,
+        raw_store=store,
+    )
+    assert [w for _, w, _ in src.requested] == list(range(1, 11))
+    # Weeks 1-9 are played (9 by the NFL week, though unscored); week 10 is not.
+    retro = {o.week for o in result.per_week if o.detail and "retroactive" in o.detail}
+    assert retro == set(range(1, 10))
+    assert [c.kwargs["week"] for c in log.warning.call_args_list] == list(range(1, 10))
+
+
+@pytest.mark.integration
+def test_played_week_with_projections_is_never_refetched(session: Session, tmp_path: Path) -> None:
+    _seed_season_with_full_schedule(session)
+    _drop_matchups_after(session, 10)
+    _set_week_scores(session, through_week=9)
+    store = RawStore(tmp_path / "raw")
+    _weekly_run(session, RecordingSleeperSource())
+
+    # Week 10 has been played, but the load that would score it failed.
+    _archive_state(session, store, week=11)
+    src = RecordingSleeperSource()
+    run_projection_backfill(
+        session,
+        league_id=LEAGUE_ID,
+        start_year=SEASON_YEAR,
+        end_year=SEASON_YEAR,
+        source=src,
+        matchups_only=True,
+        refresh_latest_week=True,
+        raw_store=store,
+    )
+    assert [w for _, w, _ in src.requested] == [11]
+
+
+@pytest.mark.integration
+def test_live_projection_responses_are_archived(
+    session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_season_with_full_schedule(session)
+    stub = RecordingSleeperSource()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/projections/" in request.url.path:
+            week = int(request.url.path.rsplit("/", 1)[1])
+            return httpx.Response(200, json=stub.projections(SEASON_YEAR, week))
+        if "trending" in request.url.path:
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json=stub.players())
+
+    monkeypatch.setattr(
+        projection_backfill,
+        "LiveSleeperSource",
+        partial(LiveSleeperSource, transport=httpx.MockTransport(handler), requests_per_min=1000),
+    )
+    store = RawStore(tmp_path / "raw")
+    run_projection_backfill(
+        session,
+        league_id=LEAGUE_ID,
+        start_year=SEASON_YEAR,
+        end_year=SEASON_YEAR,
+        first_week=MAX_FANTASY_WEEK,
+        raw_store=store,
+    )
+    row = session.execute(
+        select(SourcePayload).where(SourcePayload.endpoint == "projections_week")
+    ).scalar_one()
+    assert (row.source, row.season_year, row.week) == ("sleeper", SEASON_YEAR, MAX_FANTASY_WEEK)
+    assert json.loads(store.get(row.sha256))[0]["player_id"] == MAHOMES_SLEEPER_ID

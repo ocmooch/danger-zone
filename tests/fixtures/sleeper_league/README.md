@@ -9,6 +9,8 @@ File names = `PayloadRequest.fixture_name` (read with `FixtureSleeperLeagueSourc
   matchups and only scoring-relevant keys; players directory only for referenced players.
   Covers: regular weeks, bye weeks, failed + complete waivers, free-agent adds, a blank team
   name, the DEF slot, IR (reserve) players, pre-generated brackets, a snake draft.
+  Bench ids whose drop fell to the transaction trim were removed by hand where they put a
+  team-week over the roster maximum (the loader rejects that).
 - `synthetic/` — files that **replace** their `season_2026/` namesake for scenarios the league
   has not produced yet; every changed object carries `"_synthetic": true`:
   a trade with a draft pick + FAAB (week 1 transactions), commissioner `custom_points`

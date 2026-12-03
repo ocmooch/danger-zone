@@ -24,23 +24,30 @@ season-scoped scoring-rule application.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal
+from uuid import uuid4
 
 from sqlalchemy import func, or_, select
 
+from ff_pipeline.archive.raw_store import PayloadMeta, record_payload
 from ff_pipeline.crawlers.sleeper.client import LiveSleeperSource
-from ff_pipeline.crawlers.sleeper.runner import run_sleeper
+from ff_pipeline.crawlers.sleeper.runner import SOURCE_NAME, run_sleeper
+from ff_pipeline.crawlers.sleeper_league.runner import nfl_week_from_archive
 from ff_pipeline.logging_config import get_logger
 from ff_pipeline.repository.models import Matchup, Projection, Season
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
+    from ff_pipeline.archive.raw_store import RawStore
     from ff_pipeline.crawlers.sleeper.client import SleeperSource
 
 log = get_logger(__name__)
 
 BACKFILL_MODE = "backfill"
+PROJECTIONS_ENDPOINT = "projections_week"
+RETROACTIVE_WARNING = "retroactive projection fetch week {week}: in-game injuries will be blank"
 
 # NFL regular-season weeks are 1..18 (and were 1..17 before 2021). Sleeper's
 # ``season_type=regular`` projections only exist within that window, so a
@@ -145,8 +152,8 @@ def _week_has_projections(session: Session, *, year: int, week: int) -> bool:
     )
 
 
-def _week_is_unplayed(session: Session, *, league_id: str, year: int, week: int) -> bool:
-    """True when the week has matchups and none of them has a score yet.
+def _scored_matchups(session: Session, *, league_id: str, year: int, week: int) -> tuple[int, int]:
+    """``(matchups with a score, all matchups)`` for one week.
 
     Sleeper stores upcoming matchups with 0-0 scores, and a played week can't
     score 0 everywhere, so "no non-zero score" means the games haven't happened.
@@ -164,8 +171,49 @@ def _week_is_unplayed(session: Session, *, league_id: str, year: int, week: int)
         .join(Season, Season.season_id == Matchup.season_id)
         .where(Season.league_id == league_id, Season.year == year, Matchup.week == week)
     ).one()
-    scored, total = int(row[0]), int(row[1])
-    return total > 0 and scored == 0
+    return int(row[0]), int(row[1])
+
+
+def _extended_ceiling(
+    session: Session, *, league_id: str, year: int, ceiling: int, current_week: int
+) -> int:
+    """``ceiling`` raised to the NFL's current week, within the fantasy season:
+    the matchup schedule lags when this week's league load did not run."""
+    season = session.execute(
+        select(Season).where(Season.league_id == league_id, Season.year == year)
+    ).scalar_one()
+    end = MAX_NFL_REGULAR_WEEK
+    if season.regular_season_weeks is not None:
+        end = min(end, season.regular_season_weeks + (season.playoff_weeks or 0))
+    return max(ceiling, min(current_week, end))
+
+
+def _archive_projections(
+    session: Session, store: RawStore, fetched: list[tuple[int, int, str, bytes]]
+) -> None:
+    """Archive the raw responses so a pre-game fetch can be replayed. Commits."""
+    if not fetched:
+        return
+    for year, week, url, body in fetched:
+        sha, _ = store.put(body)
+        record_payload(
+            session,
+            PayloadMeta(
+                source=SOURCE_NAME,
+                endpoint=PROJECTIONS_ENDPOINT,
+                request_url=url,
+                platform_league_id=None,
+                season_year=year,
+                week=week,
+                http_status=200,
+            ),
+            sha256=sha,
+            byte_size=len(body),
+            fetched_at=datetime.now(tz=UTC),
+            run_id=uuid4().hex,
+        )
+    fetched.clear()
+    session.commit()
 
 
 def run_projection_backfill(
@@ -180,6 +228,7 @@ def run_projection_backfill(
     first_week: int = 1,
     matchups_only: bool = False,
     refresh_latest_week: bool = False,
+    raw_store: RawStore | None = None,
 ) -> ProjectionBackfillResult:
     """Backfill Sleeper projections for every fantasy week in each season.
 
@@ -199,6 +248,11 @@ def run_projection_backfill(
     passed through to :func:`fantasy_week_ceiling`. Pass an open
     ``source`` to reuse one HTTP session; ``None`` opens a
     :class:`LiveSleeperSource` for the duration of the backfill.
+
+    With ``raw_store``, the live source's responses are archived in
+    ``source_payloads``, and in ``matchups_only`` mode the archived
+    ``/state/nfl`` week raises a ceiling that lags behind it. Fetching a week
+    whose games are already played logs a retroactive-fetch warning.
     """
 
     if start_year > end_year:
@@ -206,32 +260,29 @@ def run_projection_backfill(
             f"start_year ({start_year}) must be <= end_year ({end_year}) for projection backfill"
         )
 
-    if source is None:
-        with LiveSleeperSource() as live:
-            return _drive(
-                session,
-                league_id=league_id,
-                start_year=start_year,
-                end_year=end_year,
-                source=live,
-                season_type=season_type,
-                skip_populated_weeks=skip_populated_weeks,
-                first_week=first_week,
-                matchups_only=matchups_only,
-                refresh_latest_week=refresh_latest_week,
-            )
-    return _drive(
-        session,
-        league_id=league_id,
-        start_year=start_year,
-        end_year=end_year,
-        source=source,
-        season_type=season_type,
-        skip_populated_weeks=skip_populated_weeks,
-        first_week=first_week,
-        matchups_only=matchups_only,
-        refresh_latest_week=refresh_latest_week,
-    )
+    fetched: list[tuple[int, int, str, bytes]] = []
+
+    def drive(src: SleeperSource) -> ProjectionBackfillResult:
+        return _drive(
+            session,
+            league_id=league_id,
+            start_year=start_year,
+            end_year=end_year,
+            source=src,
+            season_type=season_type,
+            skip_populated_weeks=skip_populated_weeks,
+            first_week=first_week,
+            matchups_only=matchups_only,
+            refresh_latest_week=refresh_latest_week,
+            raw_store=raw_store,
+            fetched=fetched,
+        )
+
+    if source is not None:
+        return drive(source)
+    hook = (lambda *r: fetched.append(r)) if raw_store is not None else None
+    with LiveSleeperSource(on_projections=hook) as live:
+        return drive(live)
 
 
 def _drive(
@@ -246,6 +297,8 @@ def _drive(
     first_week: int,
     matchups_only: bool,
     refresh_latest_week: bool,
+    raw_store: RawStore | None,
+    fetched: list[tuple[int, int, str, bytes]],
 ) -> ProjectionBackfillResult:
     outcomes: list[WeekOutcome] = []
 
@@ -257,12 +310,22 @@ def _drive(
             log.info("Projection backfill skipping season with unknown schedule", year=year)
             continue
 
-        for week in range(first_week, ceiling + 1):
-            refresh = (
-                refresh_latest_week
-                and week == ceiling
-                and _week_is_unplayed(session, league_id=league_id, year=year, week=week)
+        current_week = None
+        if matchups_only and raw_store is not None:
+            current_week = nfl_week_from_archive(session, raw_store, year)
+        if current_week is not None:
+            ceiling = _extended_ceiling(
+                session,
+                league_id=league_id,
+                year=year,
+                ceiling=ceiling,
+                current_week=current_week,
             )
+
+        for week in range(first_week, ceiling + 1):
+            scored, total = _scored_matchups(session, league_id=league_id, year=year, week=week)
+            played = scored > 0 or (current_week is not None and week < current_week)
+            refresh = refresh_latest_week and week == ceiling and total > 0 and not played
             if (
                 skip_populated_weeks
                 and not refresh
@@ -298,6 +361,8 @@ def _drive(
                         detail=f"{type(exc).__name__}: {exc}",
                     )
                 )
+                if raw_store is not None:
+                    _archive_projections(session, raw_store, fetched)
                 log.error(
                     "Projection backfill week failed",
                     year=year,
@@ -306,17 +371,23 @@ def _drive(
                 )
                 continue
 
+            retroactive = RETROACTIVE_WARNING.format(week=week) if played else None
+            if retroactive:
+                log.warning(retroactive, year=year, week=week)
             outcomes.append(
                 WeekOutcome(
                     year=year,
                     week=week,
                     status="fetched",
+                    detail=retroactive,
                     projections_added=result.projections_added,
                     projections_updated=result.projections_updated,
                 )
             )
             # Commit per week so a later failure preserves completed weeks.
             session.commit()
+            if raw_store is not None:
+                _archive_projections(session, raw_store, fetched)
 
     return ProjectionBackfillResult(per_week=tuple(outcomes))
 

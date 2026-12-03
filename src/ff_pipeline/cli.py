@@ -679,6 +679,7 @@ def backfill_projections_cmd(
 
     from sqlalchemy.orm import Session
 
+    from ff_pipeline.archive.raw_store import RawStore
     from ff_pipeline.projection_backfill import run_projection_backfill
     from ff_pipeline.repository.database import create_app_engine
     from ff_pipeline.settings import get_settings
@@ -720,6 +721,7 @@ def backfill_projections_cmd(
                 skip_populated_weeks=not force,
                 matchups_only=current_season,
                 refresh_latest_week=current_season,
+                raw_store=RawStore(settings.sleeper_raw_dir),
             )
     finally:
         engine.dispose()
