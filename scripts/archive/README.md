@@ -23,3 +23,4 @@ together in this directory.
 | `untangle_misstamped_roster_identities.py` | 2026-06-04 | Re-homed roster identities fuzzy-matched onto the wrong same-name player (the Nelson defect, generalized). |
 | `merge_owner_identities.py` | 2026-06-07 | Merged duplicate owner rows into canonical manager identities (the two Dans / Adams / Ills splits). |
 | `repair_owner_identity_and_phantom_teams.py` | 2026-06-09 | Repaired owner-identity splits and merged phantom franchise-duplicate team rows left by an early year-less backfill. |
+| `repair_sleeper_season_projections.py` | 2026-12-03 | Rewrote 2026 Sleeper DEF projections after the DEF stat-key fix (#99) and deleted the stale June-fetched 2026 rows. |

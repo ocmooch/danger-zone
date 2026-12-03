@@ -18,9 +18,9 @@ Two steps, both refused for any season that isn't on the Sleeper platform:
    is preferred to one that stale. A decision for this season, not a rule.
 
 Usage:
-    uv run python scripts/repair_sleeper_season_projections.py --season 2026 --dry-run
-    uv run python scripts/repair_sleeper_season_projections.py --season 2026
-    uv run python scripts/repair_sleeper_season_projections.py --season 2026 --db sqlite:///copy.db
+    uv run python scripts/archive/repair_sleeper_season_projections.py --season 2026 --dry-run
+    uv run python scripts/archive/repair_sleeper_season_projections.py --season 2026
+    uv run python scripts/archive/repair_sleeper_season_projections.py --season 2026 --db sqlite:///copy.db
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 
