@@ -68,6 +68,8 @@ if TYPE_CHECKING:
 
 log = get_logger(__name__)
 
+SLEEPER_PLATFORM = "sleeper"
+
 SOURCE_NAME = "sleeper"
 TRENDING_DEFAULT_LOOKBACK_HOURS = 24
 TRENDING_DEFAULT_LIMIT = 25
@@ -186,13 +188,20 @@ def _do_run(
     scoring_rules = _load_scoring_rules(session, league_id=league_id, year=year)
     scoring_rules_found = scoring_rules is not None and bool(scoring_rules.rules)
 
-    projections = client.projections(year, week, season_type=season_type)
-    proj_counts, unresolved_proj = _upsert_projections(
-        session,
-        projections,
-        sleeper_to_player_id=sleeper_to_player_id,
-        scoring_rules=scoring_rules,
-    )
+    projections_writable = is_sleeper_platform_season(session, league_id=league_id, year=year)
+    if projections_writable:
+        projections = client.projections(year, week, season_type=season_type)
+        proj_counts, unresolved_proj = _upsert_projections(
+            session,
+            projections,
+            sleeper_to_player_id=sleeper_to_player_id,
+            scoring_rules=scoring_rules,
+        )
+    else:
+        # Legacy (NFL.com) seasons are golden: their projections are never
+        # added to, replaced or superseded. Trending is not season-scoped.
+        log.info("Skipping projections: not a Sleeper-platform season", year=year, week=week)
+        proj_counts, unresolved_proj = UpsertCounts(rows_added=0, rows_updated=0), 0
 
     fetched_at = datetime.now(tz=UTC)
     adds = client.trending("add", lookback_hours=lookback_hours, limit=trending_limit)
@@ -221,6 +230,7 @@ def _do_run(
             "trending_updated": trend_counts.rows_updated,
             "unresolved_trending": unresolved_trend,
             "scoring_rules_found": scoring_rules_found,
+            "projections_skipped_legacy_season": not projections_writable,
         }
     }
     session.add(
@@ -300,6 +310,20 @@ def _sync_sleeper_ids(
         )
         resolver.try_match(identity, source="sleeper")
     return resolver.stats.merged_ids_by_kind.get("sleeper_id", 0) - before
+
+
+def is_sleeper_platform_season(session: Session, *, league_id: str, year: int) -> bool:
+    """True only when ``(league_id, year)`` is a stored Sleeper-platform season.
+
+    Projections are written only for Sleeper seasons. Legacy (NFL.com) seasons
+    are golden, and a year with no season row yet can't be shown not to be
+    one, so both are refused.
+    """
+
+    platform = session.execute(
+        select(Season.platform).where(Season.league_id == league_id, Season.year == year)
+    ).scalar_one_or_none()
+    return platform == SLEEPER_PLATFORM
 
 
 def _build_sleeper_to_player_id_map(session: Session) -> dict[str, int]:
@@ -486,4 +510,4 @@ def _upsert_trending(
     return counts, unresolved
 
 
-__all__ = ["SleeperRunResult", "run_sleeper"]
+__all__ = ["SLEEPER_PLATFORM", "SleeperRunResult", "is_sleeper_platform_season", "run_sleeper"]

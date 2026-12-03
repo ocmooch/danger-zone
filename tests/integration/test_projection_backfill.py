@@ -36,6 +36,7 @@ from ff_pipeline.repository.models import (
     League,
     Matchup,
     Owner,
+    Platform,
     Player,
     Projection,
     ScoringRule,
@@ -123,7 +124,7 @@ class RecordingSleeperSource:
         return []
 
 
-def _seed_season_with_full_schedule(session: Session) -> None:
+def _seed_season_with_full_schedule(session: Session, *, platform: Platform = "sleeper") -> None:
     """Seed a league/season whose matchup schedule runs through week 17."""
 
     session.add(League(league_id=LEAGUE_ID, name="Test League", platform="nfl_com"))
@@ -132,6 +133,7 @@ def _seed_season_with_full_schedule(session: Session) -> None:
     season = Season(
         league_id=LEAGUE_ID,
         year=SEASON_YEAR,
+        platform=platform,
         regular_season_weeks=REGULAR_SEASON_WEEKS,
         playoff_weeks=PLAYOFF_WEEKS,
     )
@@ -452,3 +454,56 @@ def test_live_projection_responses_are_archived(
     ).scalar_one()
     assert (row.source, row.season_year, row.week) == ("sleeper", SEASON_YEAR, MAX_FANTASY_WEEK)
     assert json.loads(store.get(row.sha256))[0]["player_id"] == MAHOMES_SLEEPER_ID
+
+
+@pytest.mark.integration
+def test_backfill_never_touches_a_legacy_season(session: Session) -> None:
+    # NFL.com seasons are golden: no request is made and nothing is written,
+    # even with force (skip_populated_weeks=False).
+    _seed_season_with_full_schedule(session, platform="nfl_com")
+    src = RecordingSleeperSource()
+
+    result = run_projection_backfill(
+        session,
+        league_id=LEAGUE_ID,
+        start_year=SEASON_YEAR,
+        end_year=SEASON_YEAR,
+        source=src,
+        skip_populated_weeks=False,
+    )
+
+    assert src.requested == []
+    assert result.fetched == 0
+    assert session.execute(select(func.count()).select_from(Projection)).scalar_one() == 0
+
+
+@pytest.mark.integration
+def test_week_with_only_unscored_rows_is_refetched(session: Session) -> None:
+    # A row fetched before the season's rules were loaded has NULL points; it
+    # must not mark the week as populated.
+    _seed_season_with_full_schedule(session)
+    player = Player(name_full="Patrick Mahomes", position="QB", sleeper_id=MAHOMES_SLEEPER_ID)
+    session.add(player)
+    session.flush()
+    session.add(
+        Projection(
+            player_id=player.player_id,
+            season_year=SEASON_YEAR,
+            week=1,
+            source="sleeper",
+            projected_stats={"passing_yards": 250.0},
+            projected_points=None,
+        )
+    )
+    session.commit()
+    src = RecordingSleeperSource()
+
+    run_projection_backfill(
+        session,
+        league_id=LEAGUE_ID,
+        start_year=SEASON_YEAR,
+        end_year=SEASON_YEAR,
+        source=src,
+    )
+
+    assert (SEASON_YEAR, 1, "regular") in src.requested

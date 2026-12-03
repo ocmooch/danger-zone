@@ -32,7 +32,11 @@ from sqlalchemy import func, or_, select
 
 from ff_pipeline.archive.raw_store import PayloadMeta, record_payload
 from ff_pipeline.crawlers.sleeper.client import LiveSleeperSource
-from ff_pipeline.crawlers.sleeper.runner import SOURCE_NAME, run_sleeper
+from ff_pipeline.crawlers.sleeper.runner import (
+    SOURCE_NAME,
+    is_sleeper_platform_season,
+    run_sleeper,
+)
 from ff_pipeline.crawlers.sleeper_league.runner import nfl_week_from_archive
 from ff_pipeline.logging_config import get_logger
 from ff_pipeline.repository.models import Matchup, Projection, Season
@@ -136,16 +140,22 @@ def fantasy_week_ceiling(
 
 
 def _week_has_projections(session: Session, *, year: int, week: int) -> bool:
-    """True when at least one (non-hollow) projection row exists for the cell.
+    """True when at least one scored projection row exists for the cell.
 
-    Hollow projections are filtered before insert, so any stored row is a
-    real forecast. Used to skip already-populated weeks on a resumed run.
+    Used to skip already-populated weeks on a resumed run. A row with NULL
+    ``projected_points`` doesn't count: it was fetched before the season's
+    scoring rules were loaded, and counting it would leave the week unscored
+    for good.
     """
 
     return (
         session.execute(
             select(Projection.projection_id)
-            .where(Projection.season_year == year, Projection.week == week)
+            .where(
+                Projection.season_year == year,
+                Projection.week == week,
+                Projection.projected_points.isnot(None),
+            )
             .limit(1)
         ).first()
         is not None
@@ -303,6 +313,9 @@ def _drive(
     outcomes: list[WeekOutcome] = []
 
     for year in range(start_year, end_year + 1):
+        if not is_sleeper_platform_season(session, league_id=league_id, year=year):
+            log.info("Projection backfill skipping non-Sleeper season", year=year)
+            continue
         ceiling = fantasy_week_ceiling(
             session, league_id=league_id, year=year, matchups_only=matchups_only
         )
