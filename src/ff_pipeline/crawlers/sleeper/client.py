@@ -44,6 +44,7 @@ from tenacity import (
 from ff_pipeline.logging_config import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from types import TracebackType
 
 log = get_logger(__name__)
@@ -97,10 +98,13 @@ class LiveSleeperSource:
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         user_agent: str = DEFAULT_USER_AGENT,
         transport: httpx.BaseTransport | None = None,
+        on_projections: Callable[[int, int, str, bytes], None] | None = None,
     ) -> None:
         rpm = max(_MIN_REQUESTS_PER_MIN, min(_MAX_REQUESTS_PER_MIN, int(requests_per_min)))
         self._min_interval = 60.0 / rpm
         self._last_request_t = 0.0
+        self._last_body = b""
+        self._on_projections = on_projections  # (year, week, url, raw body)
         self._client = httpx.Client(
             headers={
                 "User-Agent": user_agent,
@@ -136,7 +140,10 @@ class LiveSleeperSource:
         self, year: int, week: int, *, season_type: str = "regular"
     ) -> list[dict[str, Any]]:
         url = f"{BASE_COM}/projections/nfl/{year}/{week}?season_type={season_type}"
-        return cast("list[dict[str, Any]]", self._get_json(url, expected_type=list))
+        payload = self._get_json(url, expected_type=list)
+        if self._on_projections is not None:
+            self._on_projections(year, week, url, self._last_body)
+        return cast("list[dict[str, Any]]", payload)
 
     def trending(
         self, kind: str, *, lookback_hours: int = 24, limit: int = 25
@@ -170,6 +177,7 @@ class LiveSleeperSource:
                 f"GET {url} returned unexpected JSON type "
                 f"({type(payload).__name__}, expected {expected_type.__name__})"
             )
+        self._last_body = response.content
         return payload
 
     def _sleep_for_rate_limit(self) -> None:

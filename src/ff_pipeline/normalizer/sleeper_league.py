@@ -8,8 +8,9 @@ Mapping rules: ``docs/sleeper/04_SLEEPER_FIELD_MAPPING.md`` §2-§6 and
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
 from ff_pipeline.canonical.dto import (
@@ -47,14 +48,28 @@ class NormalizeError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class RosterSnapshot:
+    """One team in one archived ``rosters`` revision (Sleeper player ids)."""
+
+    players: frozenset[str]
+    reserve: frozenset[str]
+
+
+# week -> roster_id -> snapshot
+WeekSnapshots = dict[int, dict[int, RosterSnapshot]]
+
+
+@dataclass(frozen=True, slots=True)
 class IdentityMaps:
     owner_by_user: dict[str, int]  # Sleeper user_id -> owners.owner_id
     owner_names: dict[int, str]  # owner_id -> canonical display name (team-name fallback)
     owner_abbrev: dict[int, str | None]  # owner_id -> latest legacy team_abbrev
     player_ids: dict[str, int]  # Sleeper player id -> players.player_id
-    # week -> roster_id -> reserve player ids, only for weeks an archived rosters
-    # revision covers (S5-D3); other weeks get the bench_or_reserve flag.
-    reserve_by_week: dict[int, dict[int, set[str]]] = field(default_factory=dict)
+    # Archived rosters revisions by the NFL week they were captured in (S5-D3).
+    # ``pre`` is the newest of week N (before its games); ``post[N]`` is the first
+    # of week N+1. Weeks without a ``pre`` get the bench_or_reserve flag.
+    pre_snapshots: WeekSnapshots = field(default_factory=dict)
+    post_snapshots: WeekSnapshots = field(default_factory=dict)
 
 
 def team_key(roster_id: Any) -> str:
@@ -69,6 +84,7 @@ def normalize(data: ArchivedLeague, ids: IdentityMaps) -> SeasonBundle:
     rosters = {int(r["roster_id"]): r for r in data.rosters}
     bundle.teams = _teams(data, rosters, ids, season.last_finalized_week)
     bundle.matchups, week_rosters = _matchups(data, season, ids, bundle.warnings)
+    _assert_roster_maximum(data, week_rosters)
     bundle.rosters = _draft_rosters(data, ids, bundle.warnings) + week_rosters
     bundle.transactions = _draft_legs(data, ids, bundle.warnings) + _transactions(
         data, ids, bundle.warnings
@@ -304,7 +320,9 @@ def _matchups(
         for m in entries:
             if m.get("matchup_id") is not None:
                 pairs.setdefault(int(m["matchup_id"]), []).append(m)
-        reserve = ids.reserve_by_week.get(week)
+        departed = _departed(data, _week_cutoff(data, week))
+        churned = 0
+        week_rows: list[RosterRowDTO] = []
         for m in entries:
             rid = int(m["roster_id"])
             opp = None
@@ -336,8 +354,80 @@ def _matchups(
                     extra_data=extra,
                 )
             )
-            rows.extend(_week_rows(m, week, rid, slots, finalized, reserve, ids, warnings))
+            gone = departed.get(rid, frozenset())
+            starters = {str(s) for s in (m.get("starters") or [])}
+            churned += len({str(p) for p in (m.get("players") or [])} & gone - starters)
+            week_rows.extend(_week_rows(m, week, rid, slots, finalized, gone, ids, warnings))
+        # A player started for one team and benched by another (moved after the
+        # game) keeps the starting row: team_rosters holds one row per player-week.
+        started = {r.player_id for r in week_rows if r.is_starter}
+        kept = [r for r in week_rows if r.is_starter or r.player_id not in started]
+        rows.extend(kept)
+        if churned:
+            warnings.append(f"week {week}: {churned} mid-week churn rows excluded")
+        if len(kept) < len(week_rows):
+            warnings.append(
+                f"week {week}: {len(week_rows) - len(kept)} bench rows excluded "
+                "(player started for another team)"
+            )
     return matchups, rows
+
+
+def _week_cutoff(data: ArchivedLeague, week: int) -> datetime:
+    """When week ``week``'s rosters are final: 04:00 UTC on the Wednesday after
+    it, ahead of the waiver run Sleeper still tags with that leg."""
+    if data.season_start is not None:
+        start = data.season_start
+    else:  # the Wednesday after Labor Day (first Monday of September)
+        sep1 = date(data.season, 9, 1)
+        start = sep1 + timedelta(days=(7 - sep1.weekday()) % 7 + 2)
+    return datetime.combine(start + timedelta(weeks=week), time(4), tzinfo=UTC)
+
+
+def _departed(data: ArchivedLeague, cutoff: datetime) -> dict[int, frozenset[str]]:
+    """roster_id -> players the transaction log shows were not on the team at
+    ``cutoff``: the latest move up to then took them off, or their first move is
+    a later add. A player with no moves for a team is never listed."""
+    moves: list[tuple[datetime, int, str, bool]] = []  # when, roster, player, is_add
+    for p in data.draft_picks:
+        if p.get("roster_id") is not None and p.get("player_id"):
+            moves.append(
+                (datetime.min.replace(tzinfo=UTC), int(p["roster_id"]), str(p["player_id"]), True)
+            )
+    for t in data.transactions:
+        when = _ms(t.get("status_updated")) or _ms(t.get("created"))
+        if t.get("status") != "complete" or when is None:
+            continue
+        for key, is_add in (("drops", False), ("adds", True)):
+            for sid, rid in (t.get(key) or {}).items():
+                moves.append((when, int(rid), str(sid), is_add))
+    held: dict[tuple[int, str], bool] = {}
+    for when, rid, sid, is_add in sorted(moves, key=lambda m: m[0]):
+        if when <= cutoff:
+            held[(rid, sid)] = is_add
+        else:
+            held.setdefault((rid, sid), not is_add)
+    out: dict[int, set[str]] = {}
+    for (rid, sid), on_team in held.items():
+        if not on_team:
+            out.setdefault(rid, set()).add(sid)
+    return {rid: frozenset(s) for rid, s in out.items()}
+
+
+def _assert_roster_maximum(data: ArchivedLeague, rows: list[RosterRowDTO]) -> None:
+    positions = data.league.get("roster_positions") or []
+    if not positions:
+        return
+    settings = data.league.get("settings") or {}
+    maximum = (
+        len(positions)
+        + (_int(settings.get("reserve_slots")) or 0)
+        + (_int(settings.get("taxi_slots")) or 0)
+    )
+    counts = Counter((r.week, r.team_key) for r in rows)
+    over = [f"week {w} {k}: {n}" for (w, k), n in sorted(counts.items()) if n > maximum]
+    if over:
+        raise NormalizeError(f"rosters over the {maximum}-player maximum: {'; '.join(over)}")
 
 
 def _week_rows(
@@ -346,7 +436,7 @@ def _week_rows(
     rid: int,
     slots: list[Any],
     finalized: bool,
-    reserve: dict[int, set[str]] | None,
+    departed: frozenset[str],
     ids: IdentityMaps,
     warnings: list[str],
 ) -> list[RosterRowDTO]:
@@ -384,18 +474,38 @@ def _week_rows(
         if sid in ("0", ""):
             continue  # empty starting slot (NFL.com skips them too)
         add(sid, slot.roster_slot, True, slot.platform_slot)
-    reserve_ids = reserve.get(rid) if reserve is not None else None
+    pre_week = ids.pre_snapshots.get(week)
+    post_week = ids.post_snapshots.get(week) if finalized else None
+    pre = pre_week.get(rid) if pre_week is not None else None
+    post = post_week.get(rid) if post_week is not None else None
     for sid in (str(p) for p in (m.get("players") or [])):
-        if sid in starters:
+        if sid in starters or sid in departed:
             continue
-        if reserve_ids is not None and sid in reserve_ids:
+        slot_kind = _bench_kind(sid, pre, post)
+        if slot_kind == "RES":
             r = reserve_slot()
             add(sid, r.roster_slot, False, r.platform_slot)
-        elif reserve_ids is not None:
+        elif slot_kind == "BN":
             add(sid, "BN", False, "BN")
-        else:  # S5-D3: no roster revision for this week -> honest gap flag
+        else:  # S5-D3: the snapshots can't tell -> honest gap flag
             add(sid, "BN", False, "BN", slot_certainty="bench_or_reserve")
     return rows
+
+
+def _bench_kind(sid: str, pre: RosterSnapshot | None, post: RosterSnapshot | None) -> str | None:
+    """``RES``, ``BN`` or ``None`` (either) for a non-starter, from the roster
+    snapshots before and after the week's games."""
+    if pre is None:
+        return None
+    if post is None:
+        return "RES" if sid in pre.reserve else "BN"
+    if sid in pre.reserve:
+        if sid in post.reserve:
+            return "RES"
+        return None if sid in post.players else "BN"
+    if sid in post.reserve:
+        return None if sid in pre.players else "RES"
+    return "BN"
 
 
 # ── draft ────────────────────────────────────────────────────────────────────
@@ -676,4 +786,11 @@ def _str(v: Any) -> str | None:
     return None if v in (None, "") else str(v)
 
 
-__all__ = ["IdentityMaps", "NormalizeError", "normalize", "team_key"]
+__all__ = [
+    "IdentityMaps",
+    "NormalizeError",
+    "RosterSnapshot",
+    "WeekSnapshots",
+    "normalize",
+    "team_key",
+]

@@ -21,8 +21,9 @@
 # (both fire together at login when the PC was off at 06:00 and 07:00). A second capture
 # started while one is running exits 4.
 #
-# Stops at the first failing step (no silent retries; next Wednesday re-runs everything
-# idempotently). Log: data/logs/sleeper_capture-<UTC date>.log. Exit code != 0 shows as
+# A failed capture skips steps 2 and 3. A failed update does not skip step 3. Step 4 always
+# runs, and the job exits with the first failure (no silent retries; next Wednesday re-runs
+# everything idempotently). Log: data/logs/sleeper_capture-<UTC date>.log. Exit code != 0 shows as
 # "Last Result" in Task Scheduler.
 #
 # In a console (the task in Visible mode, or a manual run) the log is also shown live, with a
@@ -68,14 +69,15 @@ fi
   if [ "$rc" -eq 0 ]; then
     echo "== step 2/4: update (load + score; each sub-step prints when it finishes)"
     LOG_LEVEL=WARNING uv run ff-pipeline sleeper-league update --if-enabled 2>&1
-    rc=${PIPESTATUS[0]}
-    echo "== update exit $rc"
-  fi
-  if [ "$rc" -eq 0 ]; then
+    urc=${PIPESTATUS[0]}
+    echo "== update exit $urc"
+    # Projections need only the capture, and can't be fetched after the games: a failed
+    # update must not skip them.
     echo "== step 3/4: projections"
     LOG_LEVEL=WARNING uv run ff-pipeline backfill-projections --current-season 2>&1
     rc=${PIPESTATUS[0]}
     echo "== projections exit $rc"
+    [ "$urc" -ne 0 ] && rc=$urc
   fi
   echo "== step 4/4: legacy verify"
   uv run ff-pipeline legacy verify 2>&1 | tail -1

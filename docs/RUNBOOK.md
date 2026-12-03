@@ -438,11 +438,16 @@ uv run ff-pipeline sleeper-league reconcile --season 2026 --out docs/sleeper/rep
 3. `backfill-projections --current-season`: Sleeper projections for the upcoming week, plus any
    earlier week that has none. The upcoming week is re-fetched on every run until it is played
    (readers use the newest fetch); played weeks are never re-fetched. Only weeks with loaded
-   matchups count, so it does nothing before a season's first matchups load;
+   matchups count, so it does nothing before a season's first matchups load; if this week's
+   load did not run, the captured `/state/nfl` week is still fetched. A week fetched after its
+   games logs `retroactive projection fetch week N: in-game injuries will be blank` (Sleeper
+   blanks players hurt in the game; this can't be recovered). Raw responses are archived in
+   `source_payloads` (`source='sleeper'`, `projections_week`; ~0.5 MB gzipped each);
 4. full `legacy verify`.
 
-The log is `data/logs/sleeper_capture-<UTC date>.log`. Each step prints `ok` or `FAILED`; the job
-stops at the first failure. Fix the cause, then run the same thing by hand from the main copy
+The log is `data/logs/sleeper_capture-<UTC date>.log`. Each step prints its exit code. A failed
+capture skips steps 2 and 3; a failed update still runs the projections; the job exits with the
+first failure. Fix the cause **before that week's first game**, then run the same thing by hand from the main copy
 (`cd ~/danger-zone-main && uv run ff-pipeline sleeper-league update`). Nothing is lost by waiting
 a week: every capture re-fetches the whole season.
 
