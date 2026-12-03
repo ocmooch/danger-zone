@@ -130,9 +130,10 @@ ff-pipeline export --table NAME --format csv   # Dump a table for ad-hoc analysi
 
 ## Scheduling
 
-**Sleeper era (2026→, S9):** two Windows Task Scheduler jobs, both on Wednesday and both run from
-`~/danger-zone-main`. That folder is a worktree pinned to `main` that shares the live `data/` and
-`.env`. Both scripts refuse any branch but `main` (RUNBOOK "The main copy"). They stay separate
+**Sleeper era (2026→, S9):** three Windows Task Scheduler jobs (two weekly on Wednesday, one
+daily), all run from `~/danger-zone-main`. That folder is a worktree pinned to `main` that shares
+the live `data/` and `.env`. Every script refuses any branch but `main` (RUNBOOK "The main
+copy"). The weekly two stay separate
 tasks so a Sleeper outage or a failed capture can never stop the backup. The backup waits for
 a running capture, though, so a missed 06:00 and 07:00 that fire together at login still back up
 the new week. A missed run starts once at the next login. The jobs need this PC on and logged
@@ -141,12 +142,14 @@ in; an always-on server with cron is the deferred long-term home (`10_OPEN_QUEST
 | Task | When | What |
 |---|---|---|
 | `dz-sleeper-capture` | Wed 06:00 ET (after Monday night + Tuesday's stat corrections) | `scripts/sleeper/weekly_capture.sh`: capture (every week to date; follows a renewed league) → `sleeper-league update --if-enabled` (load + score; on only once `SLEEPER_AUTO_LOAD=true`) → `backfill-projections --current-season` (upcoming week's projections before kickoff, plus any missing week) → full `legacy verify`. Log `data/logs/sleeper_capture-<date>.log`. |
+| `dz-projection-baselines` | Daily 08:00 ET (before the earliest kickoff) | `scripts/sleeper/daily_baselines.sh`: saves the current week's raw Sleeper + ESPN projections to `data/projection_baselines/` (pre-kickoff evidence; no DB writes; nothing outside the regular season). Log `data/logs/projection_baselines-<date>.log`. |
 | `dz-vault-sync` | Wed 07:00 (an hour after the capture, so the snapshot includes that week's data) | `scripts/vault/vault_sync.sh`: encrypted snapshot (DB + raw Sleeper archive + assets) to every vault destination; 4 rotating copies + every `seal-*` pinned. |
 
 Check either with `schtasks.exe /Query /TN <task> /V /FO LIST` ("Last Result" 0 = ok). A failed
 step stops the job with a non-zero exit; nothing retries silently, and the next run re-does
-everything idempotently (a missed correction lands the following Wednesday). There are no daily
-or game-day jobs: the user prefers retroactive, after-the-games captures.
+everything idempotently (a missed correction lands the following Wednesday). The DB is still
+loaded only retroactively, after the games; the one daily job, `dz-projection-baselines`, only
+saves raw projection files, so each game day has a pre-kickoff copy to check later fetches against.
 
 **NFL.com era (historical):** `scripts/cron.example` was the Phase 1 cron schedule (Sun/Mon/Tue/Wed
 runs + nightly backup). NFL.com fantasy is defunct; the crontab is not installed and must not be.
