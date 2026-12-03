@@ -451,12 +451,33 @@ first failure. Fix the cause **before that week's first game**, then run the sam
 (`cd ~/danger-zone-main && uv run ff-pipeline sleeper-league update`). Nothing is lost by waiting
 a week: every capture re-fetches the whole season.
 
-**The main copy (`~/danger-zone-main`):** the weekly capture (Wed 06:00) and the vault sync
-(Wed 07:00) run only on released code, never on `dev` or a
+**Projection baselines (every day, unattended):** `dz-projection-baselines` (daily 08:00 ET,
+before the earliest kickoff) runs `scripts/sleeper/daily_baselines.sh`, which saves the current
+week's raw Sleeper and ESPN projections to `data/projection_baselines/`
+(`<provider>_<season>_w<week>_<UTC stamp>.json.gz`, ~5.6 MB a day together; no DB writes). They
+are the pre-kickoff copies for checking whether a provider's projection fetched after the games
+was revised with hindsight. The week is Sleeper's `/state/nfl` week; outside the regular season
+the job does nothing. A missed run starts at the next login, so that day's copy may be from after
+some games: compare by the stamp in the file name, not the run date. Log
+`data/logs/projection_baselines-<UTC date>.log`; exit 1 = a provider failed (the other is still
+saved). By hand, from the main copy: `uv run python scripts/sleeper/capture_projection_baselines.py`
+(`--season Y --week N` to choose the week). Registered with:
+```powershell
+$action  = New-ScheduledTaskAction -Execute "wsl.exe" `
+           -Argument "-d Ubuntu -u mainuser -- /home/mainuser/danger-zone-main/scripts/sleeper/daily_baselines.sh"
+$trigger = New-ScheduledTaskTrigger -Daily -At 8am
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RunOnlyIfNetworkAvailable `
+            -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
+Register-ScheduledTask -TaskName "dz-projection-baselines" -Action $action -Trigger $trigger -Settings $settings
+```
+Then `scripts/windows/task_windows.sh hidden`.
+
+**The main copy (`~/danger-zone-main`):** the weekly capture (Wed 06:00), the vault sync
+(Wed 07:00) and the daily projection baselines (08:00) run only on released code, never on `dev` or a
 feature branch, whose unfinished work could change what a capture records. The main copy is a
 git worktree of this repo pinned to `main`. It shares the live data by symlinks: `.env` and
 `data/{fantasy.db, fantasy_validation.db, owner_platform_identities.yaml, assets, raw, reports,
-logs, backups, nflverse_cache}` point into `~/danger-zone`. The tracked files in `data/` come from
+logs, backups, nflverse_cache, projection_baselines}` point into `~/danger-zone`. The tracked files in `data/` come from
 `main`. A sparse checkout hides the three `.gitkeep` files under the linked directories, so
 `git status` stays clean. Never commit or develop in it.
 
@@ -489,7 +510,7 @@ logs, backups, nflverse_cache}` point into `~/danger-zone`. The tracked files in
   git config --worktree sparse.expectFilesOutsideOfPatterns true
   git sparse-checkout set --no-cone '/*' '!/data/' '/data/*' '!/data/logs/' '!/data/backups/' '!/data/nflverse_cache/'
   git checkout main && ln -s ~/danger-zone/.env .env
-  for p in fantasy.db fantasy_validation.db owner_platform_identities.yaml assets raw reports logs backups nflverse_cache; do
+  for p in fantasy.db fantasy_validation.db owner_platform_identities.yaml assets raw reports logs backups nflverse_cache projection_baselines; do
     ln -s ~/danger-zone/data/$p data/$p; done
   uv run ff-pipeline legacy verify     # must read the live DB and pass
   ```

@@ -1,6 +1,6 @@
-# Shows or hides the console windows of the two weekly danger-zone tasks (dz-sleeper-capture,
-# dz-vault-sync). Run it through scripts/windows/task_windows.sh from WSL. See docs/RUNBOOK.md
-# "Window mode".
+# Shows or hides the console windows of the danger-zone tasks (dz-sleeper-capture,
+# dz-vault-sync, dz-projection-baselines). Run it through scripts/windows/task_windows.sh from
+# WSL. See docs/RUNBOOK.md "Window mode".
 #
 #   Hidden  : Task Scheduler starts `conhost.exe --headless wsl.exe ...`, so no window opens.
 #   Visible : it starts `wsl.exe ...` directly, and the window shows live progress.
@@ -16,10 +16,15 @@ param(
 $ErrorActionPreference = "Stop"
 $tasks = @(
     @{ Name = "dz-sleeper-capture"; What = "weekly Sleeper capture + load + score" },
-    @{ Name = "dz-vault-sync"; What = "weekly off-site vault backup" }
+    @{ Name = "dz-vault-sync"; What = "weekly off-site vault backup" },
+    @{ Name = "dz-projection-baselines"; What = "daily raw projection baselines" }
 )
 foreach ($t in $tasks) {
-    $task = Get-ScheduledTask -TaskName $t.Name
+    $task = Get-ScheduledTask -TaskName $t.Name -ErrorAction SilentlyContinue
+    if ($null -eq $task) {
+        "{0}: not registered, skipped" -f $t.Name
+        continue
+    }
     $action = $task.Actions[0]
     # The WSL part of the command, whichever mode the task is in now.
     $wslArgs = if ($action.Execute -match "conhost") {
