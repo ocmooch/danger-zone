@@ -318,7 +318,7 @@ def load_cmd(
     )
     from ff_pipeline.crawlers.sleeper_league.runner import (
         load_league_season,
-        reserve_by_week_from_archive,
+        roster_snapshots_from_archive,
     )
     from ff_pipeline.legacy.cli import run_preflight
     from ff_pipeline.normalizer.sleeper_league import NormalizeError
@@ -340,10 +340,10 @@ def load_cmd(
             source = ArchiveSleeperLeagueSource(ss, store)
             try:
                 season = load_league(source, lid).season
-                reserve = reserve_by_week_from_archive(ss, store, lid, season)
+                snapshots = roster_snapshots_from_archive(ss, store, lid, season)
                 revisions = archived_directory_revisions(ss, store, skip_days=snapshotted_days(ss))
                 out = load_league_season(
-                    ss, source, lid, reserve_by_week=reserve, directory_revisions=revisions
+                    ss, source, lid, snapshots=snapshots, directory_revisions=revisions
                 )
             except (
                 ArchiveMissError,

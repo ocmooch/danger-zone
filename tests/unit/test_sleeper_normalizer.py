@@ -16,6 +16,7 @@ from ff_pipeline.crawlers.sleeper_league.client import FixtureSleeperLeagueSourc
 from ff_pipeline.normalizer.sleeper_league import (
     IdentityMaps,
     NormalizeError,
+    RosterSnapshot,
     normalize,
     team_key,
 )
@@ -143,10 +144,16 @@ def test_weekly_rosters_one_row_per_player_and_slots(bundle: SeasonBundle) -> No
 
 def test_known_reserve_list_makes_res_rows(data: ArchivedLeague) -> None:
     rosters = {int(r["roster_id"]): r for r in data.rosters}
-    week9 = {rid: {str(p) for p in (r.get("reserve") or [])} for rid, r in rosters.items()}
-    b = normalize(data, fixture_ids(data, reserve_by_week={9: week9}))
+    week9 = {
+        rid: RosterSnapshot(
+            frozenset(str(p) for p in (r.get("players") or [])),
+            frozenset(str(p) for p in (r.get("reserve") or [])),
+        )
+        for rid, r in rosters.items()
+    }
+    b = normalize(data, fixture_ids(data, pre_snapshots={9: week9}))
     res9 = [r for r in b.rosters if r.week == 9 and r.roster_slot == "RES"]
-    assert len(res9) == sum(len(v) for v in week9.values()) > 0
+    assert len(res9) == sum(len(v.reserve) for v in week9.values()) > 0
     assert not any("slot_certainty" in r.extra_data for r in b.rosters if r.week == 9)
 
 

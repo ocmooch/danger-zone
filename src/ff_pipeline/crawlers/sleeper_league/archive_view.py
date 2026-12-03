@@ -8,6 +8,7 @@ archive, never from the network.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from ff_pipeline.crawlers.sleeper_league.client import (
@@ -51,6 +52,7 @@ class ArchivedLeague:
     losers_bracket: list[dict[str, Any]] = field(default_factory=list)
     traded_picks: list[dict[str, Any]] = field(default_factory=list)
     matchups_by_week: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
+    season_start: date | None = None  # /state/nfl, only while it describes this season
 
 
 def load_archived_league(session: Session, store: RawStore, league_id: str) -> ArchivedLeague:
@@ -92,7 +94,14 @@ def load_league(src: SleeperLeagueSource, league_id: str) -> ArchivedLeague:
         picks.extend(lst(picks_req))
     players = j(players_request())
     by_week = {w: lst(by[(Endpoint.MATCHUPS, w)]) for w in range(1, weeks + 1)}
+    start: date | None = None
+    if isinstance(state, dict) and str(state.get("season")) == str(season):
+        try:
+            start = date.fromisoformat(str(state.get("season_start_date")))
+        except ValueError:
+            start = None
     return ArchivedLeague(
+        season_start=start,
         league_id=league_id,
         season=season,
         weeks=weeks,
