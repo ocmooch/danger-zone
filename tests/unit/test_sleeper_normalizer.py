@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,6 +14,8 @@ import pytest
 from ff_pipeline.crawlers.sleeper_league.archive_view import load_league
 from ff_pipeline.crawlers.sleeper_league.client import FixtureSleeperLeagueSource
 from ff_pipeline.normalizer.sleeper_league import (
+    AVATAR_BASE,
+    BYE,
     IdentityMaps,
     NormalizeError,
     RosterSnapshot,
@@ -91,9 +93,9 @@ def test_teams_names_draft_slots_and_platform_record(
 ) -> None:
     assert len(bundle.teams) == 12
     assert len({t.team_name for t in bundle.teams}) == 12
-    blank = [t for t in bundle.teams if t.team_name.endswith("'s Team")]
-    assert len(blank) == 1  # the fixture's blank Sleeper team name → owner-name fallback
-    assert re.fullmatch(r"Owner \d+'s Team", blank[0].team_name)
+    # The fixture's blank Sleeper team name falls back to the username, as Sleeper shows it.
+    assert sum(1 for t in bundle.teams if t.team_name == "Manager 08") == 1
+    assert not any(t.team_name.endswith("'s Team") for t in bundle.teams)
     assert sorted(t.draft_position for t in bundle.teams) == list(range(1, 13))
     assert all(t.platform_record is not None for t in bundle.teams)
     assert {t.team_abbrev for t in bundle.teams} == {str(i) for i in range(1, 13)}
@@ -244,3 +246,62 @@ def test_undecided_brackets_give_rows_but_no_places(bundle: SeasonBundle) -> Non
     assert not any(t.final_rank for t in bundle.teams)
     assert bundle.results.champion_key is None
     assert not any(m.is_playoff for m in bundle.matchups)  # weeks 1-9 are regular season
+
+
+def _users_with(data: ArchivedLeague, user_index: int, **changes: object) -> ArchivedLeague:
+    users = [dict(u) for u in data.users]
+    users[user_index] = {**users[user_index], **changes}
+    return replace(data, users=users)
+
+
+def test_team_name_falls_back_to_owner_name_only_without_a_username(
+    data: ArchivedLeague,
+) -> None:
+    idx = next(
+        i for i, u in enumerate(data.users) if not (u.get("metadata") or {}).get("team_name")
+    )
+    b = normalize(_users_with(data, idx, display_name=""), fixture_ids(data))
+    blank = [t for t in b.teams if t.team_name.endswith("'s Team")]
+    assert len(blank) == 1
+    assert re.fullmatch(r"Owner \d+'s Team", blank[0].team_name)
+
+
+def test_team_without_its_own_avatar_uses_the_user_avatar(data: ArchivedLeague) -> None:
+    custom = "https://sleepercdn.com/uploads/abc.jpg"
+    d = _users_with(data, 0, avatar="u0", metadata={"team_name": "T0", "avatar": custom})
+    d = _users_with(d, 1, avatar="u1", metadata={"team_name": "T1"})
+    ids = fixture_ids(d)
+    by_owner = {t.owner_id: t for t in normalize(d, ids).teams}
+    t0 = by_owner[ids.owner_by_user[str(d.users[0]["user_id"])]]
+    t1 = by_owner[ids.owner_by_user[str(d.users[1]["user_id"])]]
+    assert (t0.team_avatar_url, t0.owner_avatar_url) == (custom, f"{AVATAR_BASE}/u0")
+    assert (t1.team_avatar_url, t1.owner_avatar_url) == (f"{AVATAR_BASE}/u1",) * 2
+    others = [t for o, t in by_owner.items() if t not in (t0, t1)]
+    assert all(t.team_avatar_url is None for t in others)  # no avatar of either kind
+
+
+def test_finalized_week_rows_carry_the_nfl_opponent_or_bye(
+    data: ArchivedLeague, bundle: SeasonBundle
+) -> None:
+    team_of = {sid: str(p.get("team") or "") for sid, p in data.players.items()}
+    sid_of = {pid: sid for sid, pid in fixture_ids(data).player_ids.items()}
+    week5 = [r for r in bundle.rosters if r.week == 5]
+    byes = {
+        team_of[sid_of[r.player_id]] for r in week5 if (r.extra_data or {}).get("opponent") == BYE
+    }
+    assert byes == {"CAR", "KC"}  # the two franchises absent from the week-5 slate
+    games = data.nfl_games[5].opponent_of
+    for r in week5:
+        opp = (r.extra_data or {}).get("opponent")
+        if opp not in (None, BYE):
+            assert games[opp] in games  # a real week-5 opponent
+    # Week 9 is not finalized: no opponent claimed, so no false byes mid-week.
+    assert all("opponent" not in (r.extra_data or {}) for r in bundle.rosters if r.week == 9)
+
+
+def test_partial_stats_payload_infers_no_byes(data: ArchivedLeague) -> None:
+    games = data.nfl_games[5]
+    few = dict(list(games.opponent_of.items())[:4])
+    d = replace(data, nfl_games={**data.nfl_games, 5: replace(games, opponent_of=few)})
+    rows = [r for r in normalize(d, fixture_ids(d)).rosters if r.week == 5]
+    assert rows and all("opponent" not in (r.extra_data or {}) for r in rows)

@@ -66,8 +66,8 @@ lineup-change history, league-settings change log.
 |---------------|------------------|-------|
 | `users[].user_id` | `owner_platform_identities.external_user_id` → `owner_id` | manual crosswalk (D-3) |
 | `users[].display_name` | `owner_platform_identities.external_display_name` | **not** written over `owners.display_name` |
-| `users[].metadata.team_name` | `teams.team_name` | fallback `"<display_name>'s Team"` |
-| `users[].avatar` / `metadata.avatar` | `owner_avatar_asset_id` / `team_avatar_asset_id` | downloaded upstream; dashboard never calls Sleeper CDN |
+| `users[].metadata.team_name` | `teams.team_name` | fallback = `users[].display_name` (what Sleeper shows), then `"<owners.display_name>'s Team"` |
+| `users[].avatar` / `metadata.avatar` | `owner_avatar_asset_id` / `team_avatar_asset_id` | downloaded upstream; dashboard never calls Sleeper CDN. A team with no `metadata.avatar` gets the user avatar as its team avatar (what Sleeper shows) |
 | `users[].is_owner` | `commissioners` (new term row if changed) | ✅ S2: exactly one user `true`, the rest `null`; it is the only commissioner signal the API exposes |
 | `rosters[].roster_id` | `teams.platform_team_key = 'sleeper:roster:<id>'` | stable within a league; ⏸ stability across renewals is unverifiable until the first renewal (2027 re-probe) |
 | `rosters[].owner_id` | `teams.owner_id` via crosswalk | |
@@ -97,6 +97,7 @@ Each matchup payload row is one team-week:
 | `starters[]` + `roster_positions` | `team_rosters.roster_slot` via §4.1, `is_starter = true` | order of `starters` aligns with non-bench positions; `"0"` = empty slot (S2: 9 starters every team-week, no `"0"` seen yet) |
 | `players[]` minus starters | `roster_slot = 'BN'` (or `RES` / `TAXI` from roster reserve/taxi lists) | S2: `players[]` **includes IR players** (sizes 15–21), but `rosters[].reserve` is current state only. ⏸ S5 must decide how past weeks' IR players are labeled (archive revisions of `rosters` give week-end snapshots from S2 on). Loader: non-starters not rostered at the cutoff (Wed 04:00 UTC after the week, per the transaction log) are excluded; IR comes from the `rosters` revisions before and after the week's games, `bench_or_reserve` when they can't tell |
 | `players_points{id: pts}` | `team_rosters.extra_data.platform_points` | official per-player points |
+| `stats_week[].team` / `.opponent` | `team_rosters.extra_data.opponent` | finalized weeks only: the player's NFL opponent, or `"Bye"` when their team is absent from a full slate (≥24 franchises) — the NFL.com roster `opponent` contract |
 | `starters_points[]` | cross-check only | |
 
 Snapshots are written as `snapshot_kind = 'sleeper_matchup'`, `was_locked_at_kickoff = true` for
