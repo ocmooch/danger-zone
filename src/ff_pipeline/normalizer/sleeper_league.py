@@ -26,6 +26,8 @@ from ff_pipeline.normalizer.sleeper_brackets import derive_postseason
 from ff_pipeline.normalizer.slots import reserve_slot, starter_slots
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ff_pipeline.crawlers.sleeper_league.archive_view import ArchivedLeague
 
 STATUS = {
@@ -41,6 +43,10 @@ ADD_TYPE = {
 }
 LOADED_TX_STATUS = frozenset({"complete", "failed"})
 AVATAR_BASE = "https://sleepercdn.com/avatars"
+BYE = "Bye"  # the NFL.com roster ``opponent`` value for a bye week
+# A week's stats payload names at least this many franchises once its slate is
+# played (32 teams, at most 6 on bye); fewer means it is partial or empty.
+MIN_FRANCHISES_FOR_BYES = 24
 
 
 class NormalizeError(ValueError):
@@ -256,16 +262,19 @@ def _teams(
                 f"roster {rid}: Sleeper user {user_id} has no owner identity; run `owners map`"
             )
         owner_id = ids.owner_by_user[user_id]
-        meta = (users.get(user_id) or {}).get("metadata") or {}
-        name = (meta.get("team_name") or "").strip()
-        if not name:  # S5-D5: canonical owner name, not the Sleeper username
+        user = users.get(user_id) or {}
+        meta = user.get("metadata") or {}
+        # What Sleeper itself shows: the custom team name, else the username
+        # (S5-D5 revised 2026-12-09); the canonical owner name only if both are blank.
+        name = (meta.get("team_name") or "").strip() or str(user.get("display_name") or "").strip()
+        if not name:
             name = f"{ids.owner_names.get(owner_id, f'Owner {owner_id}')}'s Team"
         base, n = name, 2
         while name in used_names:  # keep UNIQUE(season_id, team_name) satisfiable
             name, n = f"{base} ({n})", n + 1
         used_names.add(name)
         s = r.get("settings") or {}
-        user = users.get(user_id) or {}
+        owner_avatar = f"{AVATAR_BASE}/{user['avatar']}" if user.get("avatar") else None
         team_avatar = str(meta.get("avatar") or "").strip()
         extras: dict[str, Any] = {
             "ppts": _points(s.get("ppts"), s.get("ppts_decimal")),
@@ -294,10 +303,9 @@ def _teams(
                 ),
                 division=_str(s.get("division")),
                 extra_data=extras,
-                team_avatar_url=team_avatar if team_avatar.startswith("http") else None,
-                owner_avatar_url=(
-                    f"{AVATAR_BASE}/{user['avatar']}" if user.get("avatar") else None
-                ),
+                # Sleeper shows the user avatar for a team with none of its own.
+                team_avatar_url=team_avatar if team_avatar.startswith("http") else owner_avatar,
+                owner_avatar_url=owner_avatar,
             )
         )
     return teams
@@ -321,6 +329,7 @@ def _matchups(
             if m.get("matchup_id") is not None:
                 pairs.setdefault(int(m["matchup_id"]), []).append(m)
         departed = _departed(data, _week_cutoff(data, week))
+        opponent_for = _opponent_resolver(data, week) if finalized else _no_opponent
         churned = 0
         week_rows: list[RosterRowDTO] = []
         for m in entries:
@@ -357,7 +366,9 @@ def _matchups(
             gone = departed.get(rid, frozenset())
             starters = {str(s) for s in (m.get("starters") or [])}
             churned += len({str(p) for p in (m.get("players") or [])} & gone - starters)
-            week_rows.extend(_week_rows(m, week, rid, slots, finalized, gone, ids, warnings))
+            week_rows.extend(
+                _week_rows(m, week, rid, slots, finalized, gone, ids, warnings, opponent_for)
+            )
         # A player started for one team and benched by another (moved after the
         # game) keeps the starting row: team_rosters holds one row per player-week.
         started = {r.player_id for r in week_rows if r.is_starter}
@@ -371,6 +382,34 @@ def _matchups(
                 "(player started for another team)"
             )
     return matchups, rows
+
+
+def _no_opponent(_sid: str) -> str | None:
+    return None
+
+
+def _opponent_resolver(data: ArchivedLeague, week: int) -> Callable[[str], str | None]:
+    """Sleeper player id -> the week's NFL opponent, ``"Bye"``, or ``None`` (unknown).
+
+    Mirrors the NFL.com roster ``opponent`` field so consumers can tell a bye
+    from a did-not-play. The player's team is the one on their stat line that
+    week, else their current Sleeper team (a DEF id is its team code). A bye is
+    only inferred when the week's stats payload covers a full slate: an empty or
+    partial payload (not captured yet, games still to play) says nothing.
+    """
+    games = data.nfl_games.get(week)
+    if games is None or len(games.opponent_of) < MIN_FRANCHISES_FOR_BYES:
+        return _no_opponent
+
+    def resolve(sid: str) -> str | None:
+        team = games.player_team.get(sid)
+        if team is None:
+            team = str((data.players.get(sid) or {}).get("team") or "").strip().upper() or None
+        if team is None:
+            return None  # free agent / unknown team: no claim either way
+        return games.opponent_of.get(team, BYE)
+
+    return resolve
 
 
 def _week_cutoff(data: ArchivedLeague, week: int) -> datetime:
@@ -439,6 +478,7 @@ def _week_rows(
     departed: frozenset[str],
     ids: IdentityMaps,
     warnings: list[str],
+    opponent_for: Callable[[str], str | None],
 ) -> list[RosterRowDTO]:
     points = m.get("players_points") or {}
     starters = [str(s) for s in (m.get("starters") or [])]
@@ -453,6 +493,8 @@ def _week_rows(
         if pid in seen:
             return
         seen.add(pid)
+        if (opponent := opponent_for(sid)) is not None:
+            extra.setdefault("opponent", opponent)
         rows.append(
             RosterRowDTO(
                 week=week,

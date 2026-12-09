@@ -170,8 +170,9 @@ two platforms share; the gaps are exactly the new tables above.
 - `teams.team_abbrev` for Sleeper seasons is set from the owner's existing lineage abbreviation
   (`team_abbrev` is a 2025-lineage label, not per-season — see memory "Owner history
   reconstruction"), so dashboard period-name logic keeps working.
-- `teams.team_name` falls back to `"<display_name>'s Team"` when Sleeper has no custom team name,
-  keeping `UNIQUE(season_id, team_name)` satisfiable.
+- `teams.team_name` falls back to the Sleeper username (as Sleeper shows it), then to
+  `"<owners.display_name>'s Team"`, when Sleeper has no custom team name; duplicates get a
+  `" (n)"` suffix, keeping `UNIQUE(season_id, team_name)` satisfiable.
 - After loading, it calls existing `recompute_rostered_spans` and the season-record derivation so
   `players.first/last_rostered_season` and team W-L-T stay consistent across eras.
 
