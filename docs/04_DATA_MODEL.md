@@ -449,7 +449,7 @@ Projected stats from external sources, scored using league rules.
 | `player_id` | INTEGER FK → players | |
 | `season_year` | INTEGER | |
 | `week` | INTEGER | |
-| `source` | TEXT | `'sleeper'`, `'nfl_com'` |
+| `source` | TEXT | `'sleeper'`, `'nfl_com'`, `'espn'` (gap-fill only, see below) |
 | `projected_stats` | TEXT (JSON) | Same shape as `player_stats_raw.stats` |
 | `projected_points` | REAL | Already-scored by league rules |
 | `fetched_at` | TIMESTAMP | |
@@ -459,6 +459,8 @@ UNIQUE(`player_id`, `season_year`, `week`, `source`, `fetched_at`)
 INDEX(`season_year`, `week`)
 
 Projections are append-only (`fetched_at` is part of the unique key) so we can analyze how projections changed over the course of a week. Historical source coverage is broader than the original crawl: Sleeper serves regular-season projection payloads for legacy years, so an empty `(season_year, week)` cell is a crawler-run coverage gap, not proof that the source lacks data.
+
+`source='espn'` rows are written only by `ff-pipeline espn-gapfill`, and only into a gap: a rostered, scored player-week of a Sleeper-platform season with no Sleeper row above 0 points and no ESPN row yet. Sleeper stays the source of truth, so ESPN never sits beside a valid Sleeper row (readers take the newest `fetched_at` across sources). ESPN's raw projected stats are scored with league rules; their `projected_stats` use the engine keys, with ESPN's single under-40 field-goal count in `field_goal_made_30_39`.
 
 ### `player_injury_reports`
 Weekly NFL injury report designations sourced from nflverse `load_injuries()`. One row per (player, season, week, game_type). Populated by `ff-pipeline injury-reports` and the repeatable backfill script `scripts/backfill_injury_reports.py`. Available from 2009 onward.
