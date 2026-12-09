@@ -472,6 +472,16 @@ Register-ScheduledTask -TaskName "dz-projection-baselines" -Action $action -Trig
 ```
 Then `scripts/windows/task_windows.sh hidden`.
 
+**ESPN projection gap-fill (by hand):** `uv run ff-pipeline espn-gapfill --season 2026 --dry-run`
+lists every gap (a rostered player-week that scored, with no Sleeper projection above 0 and no
+ESPN row) and the ESPN value it would write. Run it again without `--dry-run`, after
+`ff-pipeline backup`, to write them as `source='espn'`. ESPN's past-week projections are frozen
+pre-game values, so a fetch after the games is safe; `--from-file <baseline .json.gz>` reads a
+saved daily baseline instead of fetching. Skipped gaps are listed with the reason:
+`not_in_espn`, `hollow` (ESPN projects nothing), `out_of_range` (below 0 or 100+ points) or
+`fg_buckets_differ` (a kicker, when the season scores 0-19 / 20-29 / 30-39 FGs differently). A
+rerun only fills new gaps. Legacy seasons are refused.
+
 **The main copy (`~/danger-zone-main`):** the weekly capture (Wed 06:00), the vault sync
 (Wed 07:00) and the daily projection baselines (08:00) run only on released code, never on `dev` or a
 feature branch, whose unfinished work could change what a capture records. The main copy is a

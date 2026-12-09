@@ -1286,6 +1286,83 @@ def team_defense_cmd(
         typer.secho("Run `ff-pipeline rescore` to score the new DST rows.", fg="cyan")
 
 
+@app.command("espn-gapfill")
+def espn_gapfill_cmd(
+    season: int | None = typer.Option(
+        None, "--season", help="Season to fill (default: the season a bare `run` targets)."
+    ),
+    from_file: Path | None = typer.Option(  # noqa: B008  (typer-idiomatic)
+        None,
+        "--from-file",
+        help="Read a saved ESPN response (.json or .json.gz, e.g. a daily baseline) "
+        "instead of fetching.",
+    ),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Report each gap and its ESPN value; write nothing."
+    ),
+) -> None:
+    """Fill projection gaps with ESPN projections (``source='espn'``).
+
+    A gap is a rostered player-week that scored but has no Sleeper projection
+    above 0 and no ESPN row yet. Sleeper stays the source of truth: ESPN is
+    written only into gaps. ESPN's raw stats are scored with the league's
+    rules. Legacy (NFL.com) seasons are refused. Back up the DB first.
+    """
+    _bootstrap_settings_and_logging()
+
+    from sqlalchemy.orm import Session
+
+    from ff_pipeline.crawlers.espn.client import FileEspnSource, LiveEspnSource
+    from ff_pipeline.crawlers.espn.gapfill import EspnGapFillError, run_espn_gapfill
+    from ff_pipeline.repository.database import create_app_engine
+    from ff_pipeline.settings import get_settings
+
+    settings = get_settings()
+    year = season if season is not None else _default_run_season()
+    engine = create_app_engine(settings.database_url)
+    try:
+        with Session(engine) as ss:
+            try:
+                if from_file is not None:
+                    result = run_espn_gapfill(
+                        ss,
+                        league_id=settings.nfl_league_id,
+                        year=year,
+                        source=FileEspnSource(from_file),
+                        dry_run=dry_run,
+                    )
+                else:
+                    with LiveEspnSource() as live:
+                        result = run_espn_gapfill(
+                            ss,
+                            league_id=settings.nfl_league_id,
+                            year=year,
+                            source=live,
+                            dry_run=dry_run,
+                        )
+            except EspnGapFillError as exc:
+                typer.secho(str(exc), fg="red", err=True)
+                raise typer.Exit(code=2) from exc
+            if not dry_run:
+                ss.commit()
+    finally:
+        engine.dispose()
+
+    for o in result.outcomes:
+        filled = o.status in ("written", "would_write")
+        pts = f" {o.projected_points:.2f}" if o.projected_points is not None else ""
+        role = "starter" if o.is_starter else "bench"
+        typer.secho(
+            f"  W{o.week} {o.name} ({o.position or '?'}, {role}): {o.status}{pts}",
+            fg="green" if filled else "yellow",
+        )
+    verb = "would fill" if dry_run else "filled"
+    typer.echo(
+        f"ESPN gap-fill {year}: gaps={len(result.outcomes)}, {verb}={result.filled}, "
+        f"skipped={result.skipped}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # status
 # ---------------------------------------------------------------------------
