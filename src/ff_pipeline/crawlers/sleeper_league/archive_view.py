@@ -53,6 +53,37 @@ class ArchivedLeague:
     traded_picks: list[dict[str, Any]] = field(default_factory=list)
     matchups_by_week: dict[int, list[dict[str, Any]]] = field(default_factory=dict)
     season_start: date | None = None  # /state/nfl, only while it describes this season
+    # From the weekly Sleeper stats payloads: the NFL games of each week, used to
+    # tell a bye from a did-not-play on the weekly roster rows.
+    nfl_games: dict[int, NflWeekGames] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class NflWeekGames:
+    """One NFL week as Sleeper's stats payload reports it.
+
+    ``opponent_of`` maps every franchise seen in the payload (as a ``team`` or an
+    ``opponent``) to its opponent; ``player_team`` is the team each player with a
+    stat line played for that week (so a later trade does not rewrite history).
+    """
+
+    opponent_of: dict[str, str]
+    player_team: dict[str, str]
+
+
+def nfl_week_games(lines: list[dict[str, Any]]) -> NflWeekGames:
+    opponent_of: dict[str, str] = {}
+    player_team: dict[str, str] = {}
+    for line in lines:
+        team = str(line.get("team") or "").strip().upper()
+        opp = str(line.get("opponent") or "").strip().upper()
+        if team and opp:
+            opponent_of.setdefault(team, opp)
+            opponent_of.setdefault(opp, team)
+        sid = str(line.get("player_id") or "")
+        if team and sid:
+            player_team[sid] = team
+    return NflWeekGames(opponent_of=opponent_of, player_team=player_team)
 
 
 def load_archived_league(session: Session, store: RawStore, league_id: str) -> ArchivedLeague:
@@ -117,7 +148,16 @@ def load_league(src: SleeperLeagueSource, league_id: str) -> ArchivedLeague:
         losers_bracket=lst(by[(Endpoint.LOSERS_BRACKET, None)]),
         traded_picks=lst(by[(Endpoint.TRADED_PICKS, None)]),
         matchups_by_week=by_week,
+        nfl_games={
+            w: nfl_week_games(lst(by[(Endpoint.STATS_WEEK, w)])) for w in range(1, weeks + 1)
+        },
     )
 
 
-__all__ = ["ArchivedLeague", "load_archived_league", "load_league"]
+__all__ = [
+    "ArchivedLeague",
+    "NflWeekGames",
+    "load_archived_league",
+    "load_league",
+    "nfl_week_games",
+]
