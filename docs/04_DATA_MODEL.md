@@ -205,6 +205,16 @@ same stale `M. Wilson` nflverse miss. Never-rostered / never-scored ghost rows
 are currently 400 (242 active per raw nflverse status, 158 inactive). Duplicate
 same-player / same-season / same-week roster rows are 0.
 
+**Re-audit (2026-12-10, `data/fantasy.db`, 5,014 players).** `last_season IS NULL` = 276, every
+one of them also `rookie_year IS NULL` (275 without a `gsis_id`, 258 of those Sleeper-only). Among
+league-rostered players the 38 nulls are unchanged in kind: 32 synthetic team DEF rows, 4 NFL.com-only
+historical aliases, 1 stale `gsis_id` absent from `load_players()` (Deonte Harris), and 1 Sleeper-era
+row with no `gsis_id` link (Joe Milton, 2026). None of them has a
+`player_season_positions` row to backfill from, and a team DEF has no NFL career, so they stay NULL
+as honest source gaps. Ghost rows grew to 2,281 (2,012 with a `gsis_id`, 269 Sleeper-only; 596 active
+per raw nflverse status) as nflverse and Sleeper ingestion widened. The policy is unchanged: ghosts stay
+in the DB, and consumers filter with `league_relevant` / a non-NULL rostered span. Duplicate roster rows: 0.
+
 | Column | Type | Notes |
 |--------|------|-------|
 | `player_id` | INTEGER PK AUTOINCREMENT | Internal stable ID |
